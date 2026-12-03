@@ -22,6 +22,20 @@
           "card_number": "Water card"
         }
       },
+      "cost": {
+        "title": "Water cost",
+        "description": "Price each day's water usage for the Energy dashboard. Each resident gets 3.5 m³ a month at the low rate (7 m³ on a two-month bill); usage above that allowance is charged at the high rate, counted from the start of each billing period. Enter the number of residents shown on your bill, or 0 to turn cost tracking off. The defaults are the national rates from January 2026, including VAT and sewage; rates are updated every January.",
+        "data": {
+          "residents": "Residents (as shown on the bill)",
+          "low_rate": "Low rate",
+          "high_rate": "High rate"
+        },
+        "data_description": {
+          "residents": "Sets the low-rate allowance. Some households, for example with certain disability benefits, get a larger allowance, which shows on the bill as more residents.",
+          "low_rate": "Price per m³ within the allowance.",
+          "high_rate": "Price per m³ above the allowance."
+        }
+      },
       "reconfigure": {
         "title": "Update session token",
         "description": "To update the session token, sign in at [mast.co.il]({mast_url}). In the site's browser console, run `copy(JSON.parse(localStorage.getItem('user')||'{}').token)` and paste the result below. Chrome and Firefox may ask you to type `allow pasting` before pasting the snippet. Leave blank to keep the current token.",
@@ -53,6 +67,27 @@
       "reauth_successful": "Token updated.",
       "reconfigure_successful": "Done.",
       "no_water_cards": "MAST did not accept company {company} for daily readings or for billing data, so no water card could be found for this account. Check that the account has a water card with this water corporation."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Water cost",
+        "description": "Price each day's water usage for the Energy dashboard. Each resident gets 3.5 m³ a month at the low rate (7 m³ on a two-month bill); usage above that allowance is charged at the high rate, counted from the start of each billing period. Enter the number of residents shown on your bill, or 0 to turn cost tracking off. The defaults are the national rates from January 2026, including VAT and sewage; rates are updated every January.",
+        "data": {
+          "residents": "Residents (as shown on the bill)",
+          "low_rate": "Low rate",
+          "high_rate": "High rate"
+        },
+        "data_description": {
+          "residents": "Sets the low-rate allowance. Some households, for example with certain disability benefits, get a larger allowance, which shows on the bill as more residents.",
+          "low_rate": "Price per m³ within the allowance.",
+          "high_rate": "Price per m³ above the allowance."
+        }
+      }
+    },
+    "abort": {
+      "no_daily_readings": "This water corporation provides no daily readings, so there is no usage to price."
     }
   },
   "entity": {

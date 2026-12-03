@@ -322,6 +322,10 @@ async def test_initial_flow_accepts_resume_credential_without_valid_jwt(
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], user_input
         )
+        assert result["step_id"] == "cost"
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"residents": 0, "low_rate": 8.51, "high_rate": 15.62}
+        )
         assert result["type"] is FlowResultType.CREATE_ENTRY
         assert result["data"][CONF_TOKEN] == renewed
         assert result["data"][CONF_USER_TOKEN] == "rotated-credential"
@@ -361,6 +365,10 @@ async def test_setup_keeps_multiple_card_picker(hass):
         assert result["step_id"] == "card"
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"], {"card_number": "222"}
+        )
+        assert result["step_id"] == "cost"
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"residents": 0, "low_rate": 8.51, "high_rate": 15.62}
         )
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["data"]["card_number"] == "222"

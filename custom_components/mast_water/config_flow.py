@@ -7,10 +7,18 @@ from datetime import timedelta
 from typing import Any
 
 import voluptuous as vol
-from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
-from homeassistant.core import HomeAssistant
+from homeassistant.config_entries import (
+    ConfigEntry,
+    ConfigFlow,
+    ConfigFlowResult,
+    OptionsFlowWithReload,
+)
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import (
+    NumberSelector,
+    NumberSelectorConfig,
+    NumberSelectorMode,
     SelectOptionDict,
     SelectSelector,
     SelectSelectorConfig,
@@ -31,9 +39,15 @@ from .const import (
     CONF_BILLING_ONLY,
     CONF_CARD,
     CONF_COMPANY_ID,
+    CONF_HIGH_RATE,
+    CONF_LOW_RATE,
+    CONF_RESIDENTS,
     CONF_TOKEN,
     CONF_USER_TOKEN,
+    COST_UNIT,
     DEFAULT_COMPANY_ID,
+    DEFAULT_HIGH_RATE,
+    DEFAULT_LOW_RATE,
     DOMAIN,
 )
 from .helpers import Card, token_expiry
@@ -117,6 +131,11 @@ class MastConfigFlow(ConfigFlow, domain=DOMAIN):
 
     VERSION = 1
 
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry: ConfigEntry) -> MastOptionsFlow:
+        return MastOptionsFlow()
+
     def __init__(self) -> None:
         self._token = ""
         self._user_token = ""
@@ -124,6 +143,7 @@ class MastConfigFlow(ConfigFlow, domain=DOMAIN):
         self._cards: list[Card] = []
         self._companies: list[dict[str, Any]] = []
         self._billing_only = False
+        self._entry_data: dict[str, Any] = {}
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -302,17 +322,20 @@ class MastConfigFlow(ConfigFlow, domain=DOMAIN):
             ):
                 errors["base"] = error
             else:
-                return self.async_create_entry(
-                    title="MAST water meter",
-                    data={
-                        CONF_CARD: card,
-                        CONF_TOKEN: self._token,
-                        CONF_COMPANY_ID: self._company,
-                        CONF_USER_TOKEN: self._user_token,
-                        # Only stored when true, so existing entries are unchanged.
-                        **({CONF_BILLING_ONLY: True} if self._billing_only else {}),
-                    },
-                )
+                self._entry_data = {
+                    CONF_CARD: card,
+                    CONF_TOKEN: self._token,
+                    CONF_COMPANY_ID: self._company,
+                    CONF_USER_TOKEN: self._user_token,
+                    # Only stored when true, so existing entries are unchanged.
+                    **({CONF_BILLING_ONLY: True} if self._billing_only else {}),
+                }
+                if self._billing_only:
+                    # No daily readings, so there is no usage to price.
+                    return self.async_create_entry(
+                        title="MAST water meter", data=self._entry_data
+                    )
+                return await self.async_step_cost()
 
         if self._cards:
             schema = vol.Schema(
@@ -335,6 +358,18 @@ class MastConfigFlow(ConfigFlow, domain=DOMAIN):
         else:
             schema = vol.Schema({vol.Required(CONF_CARD): str})
         return self.async_show_form(step_id="card", data_schema=schema, errors=errors)
+
+    async def async_step_cost(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Ask for the tariff during setup; Configure changes it later."""
+        if user_input is not None:
+            return self.async_create_entry(
+                title="MAST water meter",
+                data=self._entry_data,
+                options=_cost_options(user_input),
+            )
+        return self.async_show_form(step_id="cost", data_schema=_cost_schema({}))
 
     async def async_step_reconfigure(
         self, user_input: dict[str, Any] | None = None
@@ -428,4 +463,60 @@ class MastConfigFlow(ConfigFlow, domain=DOMAIN):
             ),
             errors=errors,
             description_placeholders={"mast_url": "https://mast.co.il"},
+        )
+
+
+RATE_SELECTOR = NumberSelector(
+    NumberSelectorConfig(
+        min=0,
+        max=1000,
+        step=0.01,
+        mode=NumberSelectorMode.BOX,
+        unit_of_measurement=f"{COST_UNIT}/m³",
+    )
+)
+RESIDENTS_SELECTOR = NumberSelector(
+    NumberSelectorConfig(min=0, max=50, step=1, mode=NumberSelectorMode.BOX)
+)
+
+
+def _cost_schema(options: Mapping[str, Any]) -> vol.Schema:
+    """Residents and rates, prefilled from the current options."""
+    return vol.Schema(
+        {
+            vol.Required(
+                CONF_RESIDENTS, default=options.get(CONF_RESIDENTS, 0)
+            ): RESIDENTS_SELECTOR,
+            vol.Required(
+                CONF_LOW_RATE, default=options.get(CONF_LOW_RATE, DEFAULT_LOW_RATE)
+            ): RATE_SELECTOR,
+            vol.Required(
+                CONF_HIGH_RATE, default=options.get(CONF_HIGH_RATE, DEFAULT_HIGH_RATE)
+            ): RATE_SELECTOR,
+        }
+    )
+
+
+def _cost_options(user_input: Mapping[str, Any]) -> dict[str, Any]:
+    """The number selector returns floats; residents is a whole number."""
+    return {
+        CONF_RESIDENTS: int(user_input[CONF_RESIDENTS]),
+        CONF_LOW_RATE: float(user_input[CONF_LOW_RATE]),
+        CONF_HIGH_RATE: float(user_input[CONF_HIGH_RATE]),
+    }
+
+
+class MastOptionsFlow(OptionsFlowWithReload):
+    """Tariff for the cost statistic: residents and the two water rates."""
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        if self.config_entry.data.get(CONF_BILLING_ONLY):
+            # The cost statistic prices daily readings, which these corporations lack.
+            return self.async_abort(reason="no_daily_readings")
+        if user_input is not None:
+            return self.async_create_entry(data=_cost_options(user_input))
+        return self.async_show_form(
+            step_id="init", data_schema=_cost_schema(self.config_entry.options)
         )

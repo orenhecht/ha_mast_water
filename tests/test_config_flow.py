@@ -20,6 +20,9 @@ from custom_components.mast_water.const import (
     CONF_BILLING_ONLY,
     CONF_CARD,
     CONF_COMPANY_ID,
+    CONF_HIGH_RATE,
+    CONF_LOW_RATE,
+    CONF_RESIDENTS,
     CONF_USER_TOKEN,
     DOMAIN,
     RESUME_URL,
@@ -160,10 +163,22 @@ async def test_daily_corporation_is_not_marked_billing_only(
     aioclient_mock.get(CARDS_URL, json=[{"waterCardNumber": "12345", "address": "x"}])
     with patch(GET_READINGS, fake_get_readings), patch(STATS):
         result = await run_flow(hass)
+        # Daily readings can be priced, so setup asks for the tariff next.
+        assert result["type"] is FlowResultType.FORM
+        assert result["step_id"] == "cost"
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {CONF_RESIDENTS: 3.0, CONF_LOW_RATE: 8.51, CONF_HIGH_RATE: 15.62},
+        )
         await hass.async_block_till_done()
 
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert CONF_BILLING_ONLY not in result["data"]
+    assert result["result"].options == {
+        CONF_RESIDENTS: 3,
+        CONF_LOW_RATE: 8.51,
+        CONF_HIGH_RATE: 15.62,
+    }
     reg = er.async_get(hass)
     assert reg.async_get_entity_id("sensor", DOMAIN, "12345_meter_reading") is not None
 

@@ -38,6 +38,7 @@ water page, and retries.
 | Item | Meaning |
 |---|---|
 | Statistic `mast_water:meter_<card>` ("MAST water meter", m³) | The full history. **Use this in the Energy dashboard.** |
+| Statistic `mast_water:cost_<card>` ("MAST water cost", ILS) | Optional: the cost of that usage at the tiered household rates (see [Water cost](#water-cost)) |
 | Sensor *Meter reading* | Latest cumulative reading (m³) |
 | Sensor *Latest daily usage* | Difference between the two most recent daily readings (m³) |
 | Sensor *Last billing period end* | Date the latest billed period closed, i.e. where the next billing period starts. Attributes: `year`, `period`, `days`, `total_usage`, `water_price`, `sewage_price`, and `history` (every billed period, oldest first, for charts) |
@@ -89,6 +90,35 @@ working until that JWT expires; reauthentication then asks for the session token
 Settings → Dashboards → Energy → Water consumption → **Add water source** → choose **MAST water meter** (the
 `mast_water:meter_<card>` statistic).
 
+To track cost as well, turn on [Water cost](#water-cost), then in the same water source choose **Use an entity
+tracking the total costs** → **MAST water cost** (the `mast_water:cost_<card>` statistic). Set Home Assistant's
+currency to ILS (Settings → System → General) so the cost shows in shekels.
+
+## Water cost
+
+Household water in Israel has two rates. Each resident gets 3.5 m³ a month at the low rate (7 m³ on a
+two-month bill), and anything above that is billed at the high rate. Setup asks for the following after you
+pick the water card; to change them later, open **Settings → Devices & services → MAST Water → Configure**:
+
+- **Residents**: the number of residents shown on your bill. Some households get a larger allowance (for
+  example with certain disability benefits); the bill shows that as more residents. `0` turns cost off.
+- **Low rate** and **High rate** (ILS per m³, VAT and sewage included). The defaults are the national rates
+  from January 2026, 8.51 and 15.62. Rates are updated every January, so update them here when they change.
+
+For each day the integration adds up your usage since the start of the current billing period. Usage up to
+the allowance costs the low rate, and anything above it the high rate. Billing periods come from your bills
+(the *Last billing period end* sensor): a period runs from the day after one closing reading up to the next,
+and after the latest bill new periods of the same length are assumed until the next bill arrives. Without
+any bill, calendar months are used.
+
+When cost is first turned on, the meter history already imported is priced too. Changing the rates applies
+from the next imported day; earlier days keep the price they were imported with. Setting residents to 0 and
+back again reprices the whole history.
+
+The result is an estimate. Your share of the building's shared usage appears on the bill but not in the
+daily readings, so it is not included, and fixed charges are not either. If a bill closes on a different day
+than assumed, the days around it are not repriced.
+
 ## Limits
 
 - MAST publishes **one cumulative reading per day**, so the dashboard has daily granularity and the newest
@@ -136,7 +166,8 @@ logger:
 
 ## Reset history
 
-Remove the integration, delete the `mast_water:meter_<card>` statistic (Developer tools → Statistics), delete
+Remove the integration, delete the `mast_water:meter_<card>` statistic (and `mast_water:cost_<card>`, if you
+used cost) in Developer tools → Statistics, delete
 `.storage/mast_water.<card>`, and add the integration again.
 
 ## Development

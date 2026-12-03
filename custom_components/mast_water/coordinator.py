@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
+from typing import Any
 
 from homeassistant.components.recorder.models import StatisticData, StatisticMetaData
 from homeassistant.components.recorder.statistics import (
@@ -35,9 +36,15 @@ from .const import (
     CHUNK_DAYS,
     CONF_BILLING_ONLY,
     CONF_COMPANY_ID,
+    CONF_HIGH_RATE,
+    CONF_LOW_RATE,
+    CONF_RESIDENTS,
     CONF_TOKEN,
     CONF_USER_TOKEN,
+    COST_UNIT,
     DEFAULT_COMPANY_ID,
+    DEFAULT_HIGH_RATE,
+    DEFAULT_LOW_RATE,
     DOMAIN,
     SMALL_CHUNK_DAYS,
     STATISTICS_REPAIR_VERSION,
@@ -48,9 +55,13 @@ from .const import (
 from .helpers import (
     BillingPeriod,
     Reading,
+    Tariff,
     billing_from_dict,
     billing_to_dict,
+    build_cost_rows,
     build_rows,
+    cost_anchor_from_dict,
+    cost_anchor_to_dict,
     token_expiry,
     token_issued,
 )
@@ -83,21 +94,50 @@ def statistic_id(card: str) -> str:
     return f"{DOMAIN}:meter_{card}"
 
 
-def _metadata(card: str) -> StatisticMetaData:
+def cost_statistic_id(card: str) -> str:
+    """External statistic id of the water cost, for the Energy dashboard."""
+    return f"{DOMAIN}:cost_{card}"
+
+
+def _statistic_metadata(
+    stat_id: str, name: str, unit: str, unit_class: str | None
+) -> StatisticMetaData:
     meta: dict = {
         "has_sum": True,
-        "name": "MAST water meter",
+        "name": name,
         "source": DOMAIN,
-        "statistic_id": statistic_id(card),
-        "unit_of_measurement": "m³",
+        "statistic_id": stat_id,
+        "unit_of_measurement": unit,
     }
     if StatisticMeanType is not None:
         meta["mean_type"] = StatisticMeanType.NONE
     else:  # pragma: no cover
         meta["has_mean"] = False
     if "unit_class" in getattr(StatisticMetaData, "__annotations__", {}):
-        meta["unit_class"] = "volume"
+        meta["unit_class"] = unit_class
     return meta  # type: ignore[return-value]
+
+
+def _metadata(card: str) -> StatisticMetaData:
+    return _statistic_metadata(statistic_id(card), "MAST water meter", "m³", "volume")
+
+
+def _cost_metadata(card: str) -> StatisticMetaData:
+    return _statistic_metadata(
+        cost_statistic_id(card), "MAST water cost", COST_UNIT, None
+    )
+
+
+def tariff_from_options(options: Mapping[str, Any]) -> Tariff | None:
+    """The configured tariff, or None while cost tracking is off (no residents)."""
+    residents = int(options.get(CONF_RESIDENTS) or 0)
+    if residents <= 0:
+        return None
+    return Tariff(
+        residents,
+        float(options.get(CONF_LOW_RATE, DEFAULT_LOW_RATE)),
+        float(options.get(CONF_HIGH_RATE, DEFAULT_HIGH_RATE)),
+    )
 
 
 class MastCoordinator(DataUpdateCoordinator[MastData]):
@@ -122,6 +162,8 @@ class MastCoordinator(DataUpdateCoordinator[MastData]):
         self._card = card
         # Billing-only corporations have no daily readings: billing is all there is.
         self.billing_only: bool = bool(entry.data.get(CONF_BILLING_ONLY, False))
+        # Options changes reload the entry, so the tariff is fixed for this coordinator.
+        self._tariff = tariff_from_options(entry.options)
         self._expiry = token_expiry(token)
         self._store: Store = Store(hass, STORE_VERSION, f"{DOMAIN}.{card}")
         # Billed periods are kept here (and on disk) so that a period stays known
@@ -441,6 +483,48 @@ class MastCoordinator(DataUpdateCoordinator[MastData]):
             "Reimported %d MAST statistics rows to repair date boundaries", len(rows)
         )
 
+    async def _import_cost(
+        self,
+        stored: dict,
+        readings: list[Reading],
+        periods: tuple[BillingPeriod, ...],
+        today: date,
+    ) -> None:
+        """Import the cost statistic: each day's usage priced with the tiered tariff.
+
+        On the first run with a tariff the meter history already in the recorder is
+        priced too, so the cost has the same history as the meter. Rate changes apply
+        from the next imported day; turning cost tracking off forgets the cost anchor,
+        so turning it back on prices the whole history again.
+        """
+        if self._tariff is None:
+            if stored.pop("cost", None) is not None:
+                await self._store.async_save(stored)
+            return
+        anchor = cost_anchor_from_dict(stored.get("cost"))
+        if anchor is None or anchor.day < readings[0].day:
+            since = anchor.day if anchor else today - timedelta(days=BACKFILL_DAYS)
+            tz = dt_util.DEFAULT_TIME_ZONE
+            older = [
+                Reading(datetime.fromtimestamp(row["start"], tz).date(), row["state"])
+                for row in await self._statistic_rows(since, readings[0].day)
+                if row.get("state") is not None
+            ]
+            readings = older + readings
+        rows, anchor = build_cost_rows(
+            readings, dt_util.DEFAULT_TIME_ZONE, self._tariff, periods, anchor
+        )
+        if not rows or anchor is None:
+            return
+        async_add_external_statistics(
+            self.hass,
+            _cost_metadata(self._card),
+            [StatisticData(start=r.start, state=r.state, sum=r.sum) for r in rows],
+        )
+        stored["cost"] = cost_anchor_to_dict(anchor)
+        await self._store.async_save(stored)
+        _LOGGER.debug("Imported %d cost rows up to %s", len(rows), anchor.day)
+
     async def _fetch_billing(
         self, *, strict: bool = False
     ) -> tuple[BillingPeriod, ...]:
@@ -566,14 +650,8 @@ class MastCoordinator(DataUpdateCoordinator[MastData]):
                 _metadata(self._card),
                 [StatisticData(start=r.start, state=r.state, sum=r.sum) for r in rows],
             )
-            await self._store.async_save(
-                {
-                    **stored,
-                    "reading": a_reading,
-                    "sum": a_sum,
-                    "day": a_day.isoformat(),
-                }
-            )
+            stored.update(reading=a_reading, sum=a_sum, day=a_day.isoformat())
+            await self._store.async_save(stored)
             _LOGGER.debug("Imported %d statistics rows up to %s", len(rows), a_day)
 
         self.auth_failures = 0
@@ -587,6 +665,11 @@ class MastCoordinator(DataUpdateCoordinator[MastData]):
         )
         history = await self._fetch_billing()
         self._persist_renewed_token()
+        try:
+            await self._import_cost(stored, readings, history, today)
+        except Exception:
+            # The cost is an extra: it must never break the meter statistic or sensors.
+            _LOGGER.exception("Could not import the MAST water cost statistic")
         return MastData(
             latest.value,
             latest.day,

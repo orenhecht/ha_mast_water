@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import base64
 import json
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
-from datetime import UTC, date, datetime, tzinfo
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from typing import Any
 
 
@@ -233,3 +234,147 @@ def build_rows(
         start = datetime(r.day.year, r.day.month, r.day.day, tzinfo=tz)
         rows.append(StatRow(start=start, state=r.value, sum=round(running, 6)))
     return rows, prev, running, last_day
+
+
+# ------------------------------------------------------------------ tiered cost
+
+# Each resident gets 3.5 m3 a month at the low rate (7 m3 on a two-month bill).
+MONTHLY_ALLOWANCE_PER_RESIDENT = 3.5
+_DAYS_PER_MONTH = 30.44
+_DEFAULT_PERIOD_DAYS = 61  # most corporations bill every two months
+
+
+@dataclass(frozen=True)
+class Tariff:
+    """Two-tier household water tariff (ILS per m3, VAT and sewage included)."""
+
+    residents: int
+    low_rate: float
+    high_rate: float
+
+    def allowance(self, months: int) -> float:
+        """Low-rate allowance (m3) for a billing period of ``months`` months."""
+        return MONTHLY_ALLOWANCE_PER_RESIDENT * self.residents * months
+
+
+@dataclass(frozen=True)
+class CostPeriod:
+    """The billing period a day falls in: days after ``start`` up to ``end``."""
+
+    start: date  # exclusive: the previous period's closing reading
+    end: date  # inclusive: this period's closing reading
+    months: int
+
+
+@dataclass(frozen=True)
+class CostAnchor:
+    """Where the cost statistic stopped: everything needed to continue it."""
+
+    day: date
+    reading: float
+    sum: float
+    period_end: date
+    period_usage: float
+
+
+def _months(days: int) -> int:
+    return max(1, round(days / _DAYS_PER_MONTH))
+
+
+def _calendar_month(day: date) -> CostPeriod:
+    first = day.replace(day=1)
+    following = (first + timedelta(days=32)).replace(day=1)
+    return CostPeriod(first - timedelta(days=1), following - timedelta(days=1), 1)
+
+
+def cost_period(day: date, periods: Sequence[BillingPeriod]) -> CostPeriod:
+    """Find the billing period of a day from the billed periods (oldest first).
+
+    A period runs from the day after the previous closing reading up to and including
+    its own. Days after the last bill continue in periods of the last bill's length,
+    since the next bill is not known yet. Without bills (or before the first one),
+    calendar months are used.
+    """
+    previous_end: date | None = None
+    for period in periods:
+        length = period.days or (
+            (period.end - previous_end).days if previous_end else None
+        )
+        if day <= period.end:
+            if length is None or length <= 0:
+                return _calendar_month(day)
+            start = period.end - timedelta(days=length)
+            return (
+                CostPeriod(start, period.end, _months(length))
+                if day > start
+                else _calendar_month(day)
+            )
+        previous_end = period.end
+    if not periods:
+        return _calendar_month(day)
+    last = periods[-1]
+    length = last.days or (
+        (last.end - periods[-2].end).days if len(periods) > 1 else _DEFAULT_PERIOD_DAYS
+    )
+    if length <= 0:
+        length = _DEFAULT_PERIOD_DAYS
+    count = -(-(day - last.end).days // length)  # ceiling division
+    end = last.end + timedelta(days=count * length)
+    return CostPeriod(end - timedelta(days=length), end, _months(length))
+
+
+def build_cost_rows(
+    readings: list[Reading],
+    tz: tzinfo,
+    tariff: Tariff,
+    periods: Sequence[BillingPeriod],
+    anchor: CostAnchor | None,
+) -> tuple[list[StatRow], CostAnchor | None]:
+    """Price each day's usage with the two-tier tariff, as a running cost total.
+
+    Usage is added up from the start of each billing period. Usage up to the
+    period's allowance costs the low rate and anything above it the high rate.
+    Only readings after the anchor are emitted. Like ``build_rows`` the first
+    reading without an anchor is the zero point, and a decrease adds nothing.
+    """
+    rows: list[StatRow] = []
+    for r in readings:
+        if anchor is not None and r.day <= anchor.day:
+            continue
+        period = cost_period(r.day, periods)
+        if anchor is None:
+            anchor = CostAnchor(r.day, r.value, 0.0, period.end, 0.0)
+        else:
+            delta = max(r.value - anchor.reading, 0.0)
+            used = anchor.period_usage if anchor.period_end == period.end else 0.0
+            low = min(delta, max(tariff.allowance(period.months) - used, 0.0))
+            cost = low * tariff.low_rate + (delta - low) * tariff.high_rate
+            anchor = CostAnchor(
+                r.day, r.value, anchor.sum + cost, period.end, used + delta
+            )
+        start = datetime(r.day.year, r.day.month, r.day.day, tzinfo=tz)
+        total = round(anchor.sum, 6)
+        rows.append(StatRow(start=start, state=total, sum=total))
+    return rows, anchor
+
+
+def cost_anchor_to_dict(anchor: CostAnchor) -> dict[str, Any]:
+    """Serialise a cost anchor for storage (JSON-safe)."""
+    return {
+        **asdict(anchor),
+        "day": anchor.day.isoformat(),
+        "period_end": anchor.period_end.isoformat(),
+    }
+
+
+def cost_anchor_from_dict(data: Any) -> CostAnchor | None:
+    """Rebuild a stored cost anchor; None if the stored entry is unusable."""
+    if not isinstance(data, dict):
+        return None
+    day = _day(data.get("day"))
+    period_end = _day(data.get("period_end"))
+    numbers = [_number(data.get(k)) for k in ("reading", "sum", "period_usage")]
+    if day is None or period_end is None or None in numbers:
+        return None
+    reading, total, usage = numbers
+    return CostAnchor(day, reading, total, period_end, usage)  # type: ignore[arg-type]
